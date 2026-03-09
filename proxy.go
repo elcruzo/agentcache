@@ -173,8 +173,10 @@ func (p *Proxy) serveProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.cache.Put(key, resp)
 	p.misses.Add(1)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		p.cache.Put(key, resp)
+	}
 	writeResponse(w, resp, "MISS")
 }
 

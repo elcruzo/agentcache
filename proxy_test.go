@@ -341,6 +341,92 @@ func TestGetRequestsCached(t *testing.T) {
 	}
 }
 
+func TestUpstream500NotCached(t *testing.T) {
+	var callCount atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"error":"server on fire"}`))
+	}))
+	defer upstream.Close()
+
+	proxy := newTestProxy(t, upstream, 10)
+	ts := httptest.NewServer(proxy)
+	defer ts.Close()
+
+	resp1, err := http.Post(ts.URL+"/v1/chat", "application/json", strings.NewReader(`{"prompt":"boom"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+
+	if resp1.StatusCode != 500 {
+		t.Errorf("expected 500, got %d", resp1.StatusCode)
+	}
+	if resp1.Header.Get("X-Cache") != "MISS" {
+		t.Errorf("expected MISS, got %q", resp1.Header.Get("X-Cache"))
+	}
+
+	resp2, err := http.Post(ts.URL+"/v1/chat", "application/json", strings.NewReader(`{"prompt":"boom"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+
+	if resp2.Header.Get("X-Cache") == "HIT" {
+		t.Error("500 response should NOT be cached, but got HIT")
+	}
+	if callCount.Load() != 2 {
+		t.Errorf("upstream should be called twice (500 not cached), got %d", callCount.Load())
+	}
+}
+
+func TestUpstream429NotCached(t *testing.T) {
+	var callCount atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callCount.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":"rate limited"}`))
+			return
+		}
+		w.Write([]byte(`{"result":"ok"}`))
+	}))
+	defer upstream.Close()
+
+	proxy := newTestProxy(t, upstream, 10)
+	ts := httptest.NewServer(proxy)
+	defer ts.Close()
+
+	resp1, err := http.Post(ts.URL+"/v1/chat", "application/json", strings.NewReader(`{"prompt":"retry"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+
+	if resp1.StatusCode != 429 {
+		t.Errorf("expected 429, got %d", resp1.StatusCode)
+	}
+
+	resp2, err := http.Post(ts.URL+"/v1/chat", "application/json", strings.NewReader(`{"prompt":"retry"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+
+	if resp2.StatusCode != 200 {
+		t.Errorf("retry should succeed, got %d", resp2.StatusCode)
+	}
+	if string(body) != `{"result":"ok"}` {
+		t.Errorf("expected ok response on retry, got %s", body)
+	}
+	if callCount.Load() != 2 {
+		t.Errorf("expected 2 upstream calls (429 not cached), got %d", callCount.Load())
+	}
+}
+
 func TestConcurrentSafety(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
